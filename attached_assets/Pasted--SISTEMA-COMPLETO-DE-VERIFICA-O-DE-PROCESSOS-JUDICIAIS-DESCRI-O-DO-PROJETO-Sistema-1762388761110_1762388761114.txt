@@ -1,0 +1,838 @@
+# 🚀 SISTEMA COMPLETO DE VERIFICAÇÃO DE PROCESSOS JUDICIAIS
+
+## 📋 DESCRIÇÃO DO PROJETO
+
+Sistema automatizado que:
+1. Baixa processos judiciais da API pública DataJud (CNJ)
+2. Indexa por CPF e nome usando 3 contas Supabase (1.5GB total gratuito)
+3. Verifica candidatas automaticamente quando se cadastram
+4. Atualiza diariamente com processos novos
+5. Dashboard para monitoramento
+
+---
+
+## 🏗️ ARQUITETURA
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    REPLIT (Servidor)                    │
+│  ┌───────────────────────────────────────────────────┐  │
+│  │  • Express API (webhooks, endpoints)              │  │
+│  │  • Cron Job (atualização diária às 3h)            │  │
+│  │  • Scripts de download                            │  │
+│  │  • Load Balancer (3 Supabase)                     │  │
+│  └───────────────────────────────────────────────────┘  │
+└──────────────┬──────────────────────────────────────────┘
+               │
+               ├─────────────────┬─────────────────┬───────
+               ↓                 ↓                 ↓
+┌────────────────────┐ ┌────────────────────┐ ┌────────────────────┐
+│  SUPABASE 1        │ │  SUPABASE 2        │ │  SUPABASE 3        │
+│  (500MB free)      │ │  (500MB free)      │ │  (500MB free)      │
+│  - TJSP            │ │  - TJMG            │ │  - TRT2            │
+│  - TJRJ            │ │  - TRF3            │ │  - Outros          │
+│  ~250MB cada       │ │  ~250MB cada       │ │  ~200MB            │
+└────────────────────┘ └────────────────────┘ └────────────────────┘
+```
+
+**Total de storage: 1.5GB gratuito!** 🎉
+
+---
+
+## 📁 ESTRUTURA DO PROJETO
+
+```
+verificador-datajud/
+├── index.js                      # Servidor principal Express
+├── package.json                  # Dependências
+├── .env                          # Variáveis de ambiente (criar no Replit Secrets)
+├── README.md                     # Este arquivo
+│
+├── config/
+│   └── supabase.js              # Configuração das 3 contas Supabase
+│
+├── services/
+│   ├── datajud.js               # Integração com API DataJud
+│   ├── supabase-manager.js      # Gerenciador de múltiplos Supabase
+│   ├── verificador.js           # Lógica de verificação de candidatas
+│   └── storage-monitor.js       # Monitor de espaço em disco
+│
+├── cron/
+│   └── atualizacao-diaria.js    # Job de atualização diária
+│
+├── scripts/
+│   ├── download-inicial.js      # Download dos últimos 2 anos (primeira vez)
+│   ├── criar-tabelas.js         # Criar estrutura no Supabase
+│   └── teste-conexao.js         # Testar conexões
+│
+└── utils/
+    ├── helpers.js               # Funções auxiliares
+    └── logger.js                # Sistema de logs
+```
+
+---
+
+## 🔧 CONFIGURAÇÃO INICIAL
+
+### **PASSO 1: Criar 3 projetos no Supabase**
+
+1. Acesse https://supabase.com
+2. Crie 3 projetos:
+   - `datajud-1` (para TJSP, TJRJ)
+   - `datajud-2` (para TJMG, TRF3)
+   - `datajud-3` (para TRT2, outros)
+
+3. Anote as credenciais de cada um:
+   - Project URL
+   - Service Role Key (Settings → API)
+
+---
+
+### **PASSO 2: Criar projeto no Replit**
+
+1. Acesse https://replit.com
+2. Clique em "Create Repl"
+3. Template: "Node.js"
+4. Nome: `verificador-datajud`
+
+---
+
+### **PASSO 3: Configurar variáveis de ambiente**
+
+No Replit, clique no ícone de **cadeado** (Secrets) e adicione:
+
+```env
+# Supabase 1 (TJSP, TJRJ)
+SUPABASE_1_URL=https://seu-projeto-1.supabase.co
+SUPABASE_1_KEY=sua_service_role_key_1
+
+# Supabase 2 (TJMG, TRF3)
+SUPABASE_2_URL=https://seu-projeto-2.supabase.co
+SUPABASE_2_KEY=sua_service_role_key_2
+
+# Supabase 3 (TRT2, outros)
+SUPABASE_3_URL=https://seu-projeto-3.supabase.co
+SUPABASE_3_KEY=sua_service_role_key_3
+
+# API DataJud
+DATAJUD_API_KEY=cDZHYzlZa0JadVREZDJCendQbXY6SkJlTzNjLV9TRENyQk1RdnFKZGRQdw==
+
+# Configurações gerais
+PORT=3000
+ADMIN_TOKEN=SEU_TOKEN_SECRETO_AQUI_123456
+
+# Supabase principal para candidatas
+SUPABASE_CANDIDATAS_URL=https://seu-projeto-candidatas.supabase.co
+SUPABASE_CANDIDATAS_KEY=sua_key_candidatas
+```
+
+---
+
+## 📦 CÓDIGO COMPLETO
+
+### **package.json**
+
+```json
+{
+  "name": "verificador-datajud",
+  "version": "1.0.0",
+  "description": "Sistema de verificação de processos judiciais usando API DataJud",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "criar-tabelas": "node scripts/criar-tabelas.js",
+    "download-inicial": "node scripts/download-inicial.js",
+    "teste": "node scripts/teste-conexao.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "node-cron": "^3.0.3",
+    "@supabase/supabase-js": "^2.39.0",
+    "node-fetch": "^3.3.2",
+    "dotenv": "^16.3.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
+```
+
+---
+
+### **index.js** (Servidor Principal)
+
+```javascript
+import express from 'express';
+import cron from 'node-cron';
+import { atualizacaoDiaria } from './cron/atualizacao-diaria.js';
+import { verificarCandidataWebhook } from './services/verificador.js';
+import { downloadInicial } from './scripts/download-inicial.js';
+import { getEstatisticasGerais } from './services/storage-monitor.js';
+
+const app = express();
+app.use(express.json());
+
+console.log('🚀 Iniciando Verificador DataJud...');
+
+// ========================================
+// MIDDLEWARE DE AUTENTICAÇÃO
+// ========================================
+
+function verificarToken(req, res, next) {
+  const token = req.headers.authorization?.replace('Bearer ', '');
+  
+  if (token !== process.env.ADMIN_TOKEN) {
+    return res.status(401).json({ 
+      error: 'Unauthorized',
+      message: 'Token inválido ou ausente' 
+    });
+  }
+  
+  next();
+}
+
+// ========================================
+// ROTAS PÚBLICAS
+// ========================================
+
+// Health check
+app.get('/', (req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'Verificador DataJud',
+    version: '1.0.0',
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ 
+    status: 'healthy',
+    uptime: process.uptime(),
+    timestamp: new Date().toISOString()
+  });
+});
+
+// ========================================
+// WEBHOOK DO SUPABASE
+// ========================================
+
+// Recebe quando nova candidata é inserida
+app.post('/api/webhook/candidata-inserida', verificarToken, async (req, res) => {
+  try {
+    const candidata = req.body.record;
+    
+    if (!candidata) {
+      return res.status(400).json({ error: 'Dados da candidata não encontrados' });
+    }
+
+    console.log(`\n🔍 Nova candidata recebida: ${candidata.nome} (CPF: ${candidata.cpf})`);
+
+    // Processar em background
+    verificarCandidataWebhook(candidata).catch(err => {
+      console.error('Erro no processamento:', err);
+    });
+
+    res.json({ 
+      success: true,
+      message: 'Verificação iniciada',
+      candidataId: candidata.id
+    });
+
+  } catch (error) {
+    console.error('❌ Erro no webhook:', error);
+    res.status(500).json({ 
+      error: error.message,
+      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
+    });
+  }
+});
+
+// ========================================
+// ROTAS ADMINISTRATIVAS (protegidas)
+// ========================================
+
+// Forçar atualização manual
+app.post('/api/admin/atualizar-base', verificarToken, async (req, res) => {
+  try {
+    console.log('🔄 Atualização manual solicitada...');
+    
+    // Rodar em background
+    atualizacaoDiaria().catch(err => {
+      console.error('Erro na atualização:', err);
+    });
+    
+    res.json({ 
+      success: true,
+      message: 'Atualização iniciada em background. Acompanhe os logs.',
+      timestamp: new Date().toISOString()
+    });
+
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Download inicial (primeira vez)
+app.post('/api/admin/download-inicial', verificarToken, async (req, res) => {
+  try {
+    console.log('📥 Download inicial solicitado...');
+    
+    const { anos = 2 } = req.body; // Quantos anos para trás baixar
+    
+    // Rodar em background
+    downloadInicial(anos).catch(err => {
+      console.error('Erro no download:', err);
+    });
+    
+    res.json({ 
+      success: true,
+      message: `Download dos últimos ${anos} anos iniciado. Isso vai demorar várias horas. Acompanhe os logs.`,
+      estimativaHoras: anos * 4,
+      timestamp: new Date().toISOString()
+    });
+
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Estatísticas gerais
+app.get('/api/stats', async (req, res) => {
+  try {
+    const stats = await getEstatisticasGerais();
+    res.json(stats);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Estatísticas detalhadas (por Supabase)
+app.get('/api/stats/detalhado', verificarToken, async (req, res) => {
+  try {
+    const { getEstatisticasDetalhadas } = await import('./services/storage-monitor.js');
+    const stats = await getEstatisticasDetalhadas();
+    res.json(stats);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ========================================
+// DASHBOARD HTML SIMPLES
+// ========================================
+
+app.get('/dashboard', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dashboard - Verificador DataJud</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      min-height: 100vh;
+      padding: 20px;
+    }
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+    .header {
+      background: white;
+      padding: 30px;
+      border-radius: 12px;
+      box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+      margin-bottom: 20px;
+    }
+    h1 {
+      color: #333;
+      margin-bottom: 10px;
+    }
+    .subtitle {
+      color: #666;
+      font-size: 14px;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 20px;
+      margin-bottom: 20px;
+    }
+    .stat-card {
+      background: white;
+      padding: 25px;
+      border-radius: 12px;
+      box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+    }
+    .stat-label {
+      color: #666;
+      font-size: 14px;
+      margin-bottom: 8px;
+    }
+    .stat-value {
+      color: #333;
+      font-size: 32px;
+      font-weight: bold;
+    }
+    .stat-supabase {
+      color: #888;
+      font-size: 12px;
+      margin-top: 8px;
+    }
+    .actions {
+      background: white;
+      padding: 25px;
+      border-radius: 12px;
+      box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+    }
+    .btn {
+      background: #667eea;
+      color: white;
+      border: none;
+      padding: 12px 24px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 14px;
+      margin-right: 10px;
+      margin-bottom: 10px;
+      transition: background 0.3s;
+    }
+    .btn:hover {
+      background: #5568d3;
+    }
+    .btn:disabled {
+      background: #ccc;
+      cursor: not-allowed;
+    }
+    .loading {
+      display: inline-block;
+      width: 20px;
+      height: 20px;
+      border: 3px solid #f3f3f3;
+      border-top: 3px solid #667eea;
+      border-radius: 50%;
+      animation: spin 1s linear infinite;
+    }
+    @keyframes spin {
+      0% { transform: rotate(0deg); }
+      100% { transform: rotate(360deg); }
+    }
+    .log {
+      background: #f5f5f5;
+      padding: 15px;
+      border-radius: 8px;
+      margin-top: 15px;
+      font-family: 'Courier New', monospace;
+      font-size: 12px;
+      max-height: 300px;
+      overflow-y: auto;
+      display: none;
+    }
+    .log.show {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>🔍 Dashboard - Verificador DataJud</h1>
+      <p class="subtitle">Sistema de verificação de processos judiciais</p>
+    </div>
+
+    <div class="stats-grid" id="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">Carregando...</div>
+        <div class="stat-value">
+          <div class="loading"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="actions">
+      <h3 style="margin-bottom: 15px;">Ações</h3>
+      <button class="btn" onclick="atualizarStats()">🔄 Atualizar Estatísticas</button>
+      <button class="btn" onclick="forcarAtualizacao()">⚡ Forçar Atualização Diária</button>
+      <button class="btn" onclick="toggleLogs()">📋 Ver Logs</button>
+      
+      <div class="log" id="log">
+        Logs aparecerão aqui...
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let logVisible = false;
+
+    async function atualizarStats() {
+      try {
+        const response = await fetch('/api/stats');
+        const data = await response.json();
+        
+        const grid = document.getElementById('stats-grid');
+        grid.innerHTML = \`
+          <div class="stat-card">
+            <div class="stat-label">Total de Processos</div>
+            <div class="stat-value">\${data.totalProcessos.toLocaleString('pt-BR')}</div>
+            <div class="stat-supabase">Em \${data.totalSupabases} Supabase</div>
+          </div>
+          
+          <div class="stat-card">
+            <div class="stat-label">Última Sincronização</div>
+            <div class="stat-value" style="font-size: 18px;">
+              \${data.ultimaSync ? new Date(data.ultimaSync).toLocaleString('pt-BR') : 'Nunca'}
+            </div>
+          </div>
+          
+          <div class="stat-card">
+            <div class="stat-label">Espaço Usado</div>
+            <div class="stat-value">\${data.espacoUsadoMB} MB</div>
+            <div class="stat-supabase">de \${data.espacoTotalMB} MB</div>
+          </div>
+          
+          <div class="stat-card">
+            <div class="stat-label">Status</div>
+            <div class="stat-value" style="font-size: 20px; color: #10b981;">
+              ✅ \${data.status}
+            </div>
+          </div>
+        \`;
+      } catch (error) {
+        console.error('Erro:', error);
+        alert('Erro ao carregar estatísticas');
+      }
+    }
+
+    async function forcarAtualizacao() {
+      if (!confirm('Isso vai iniciar o processo de atualização. Confirma?')) return;
+      
+      try {
+        const token = prompt('Token de admin:');
+        if (!token) return;
+
+        const response = await fetch('/api/admin/atualizar-base', {
+          method: 'POST',
+          headers: {
+            'Authorization': \`Bearer \${token}\`
+          }
+        });
+
+        const data = await response.json();
+        
+        if (data.success) {
+          alert('✅ ' + data.message);
+          addLog('Atualização iniciada: ' + new Date().toLocaleString());
+        } else {
+          alert('❌ Erro: ' + data.error);
+        }
+      } catch (error) {
+        alert('Erro: ' + error.message);
+      }
+    }
+
+    function toggleLogs() {
+      logVisible = !logVisible;
+      const logEl = document.getElementById('log');
+      logEl.classList.toggle('show', logVisible);
+    }
+
+    function addLog(message) {
+      const logEl = document.getElementById('log');
+      const timestamp = new Date().toLocaleString('pt-BR');
+      logEl.innerHTML += \`[\${timestamp}] \${message}\\n\`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    // Atualizar a cada 30 segundos
+    setInterval(atualizarStats, 30000);
+
+    // Carregar na inicialização
+    atualizarStats();
+  </script>
+</body>
+</html>
+  `);
+});
+
+// ========================================
+// CRON JOB - Atualização Diária às 3h
+// ========================================
+
+cron.schedule('0 3 * * *', () => {
+  console.log('\n⏰ CRON DISPARADO: 3h da manhã');
+  console.log('🔄 Iniciando atualização diária automática...\n');
+  
+  atualizacaoDiaria().catch(err => {
+    console.error('❌ Erro na atualização automática:', err);
+  });
+});
+
+// ========================================
+// TRATAMENTO DE ERROS GLOBAL
+// ========================================
+
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('❌ Unhandled Rejection:', reason);
+});
+
+process.on('uncaughtException', (error) => {
+  console.error('❌ Uncaught Exception:', error);
+});
+
+// ========================================
+// INICIAR SERVIDOR
+// ========================================
+
+const PORT = process.env.PORT || 3000;
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log('\n' + '='.repeat(60));
+  console.log('✅ Servidor rodando com sucesso!');
+  console.log('='.repeat(60));
+  console.log(`🌐 URL: https://${process.env.REPL_SLUG}.${process.env.REPL_OWNER}.repl.co`);
+  console.log(`📊 Dashboard: /dashboard`);
+  console.log(`💚 Health: /health`);
+  console.log(`📈 Stats: /api/stats`);
+  console.log(`⏰ Cron job: Todo dia às 3h da manhã`);
+  console.log('='.repeat(60) + '\n');
+});
+```
+
+---
+
+### **config/supabase.js**
+
+```javascript
+import { createClient } from '@supabase/supabase-js';
+
+// ========================================
+// CONFIGURAÇÃO DOS 3 SUPABASE
+// ========================================
+
+// Supabase 1: TJSP e TJRJ
+export const supabase1 = createClient(
+  process.env.SUPABASE_1_URL,
+  process.env.SUPABASE_1_KEY
+);
+
+// Supabase 2: TJMG e TRF3
+export const supabase2 = createClient(
+  process.env.SUPABASE_2_URL,
+  process.env.SUPABASE_2_KEY
+);
+
+// Supabase 3: TRT2 e outros
+export const supabase3 = createClient(
+  process.env.SUPABASE_3_URL,
+  process.env.SUPABASE_3_KEY
+);
+
+// Supabase para candidatas (pode ser qualquer um dos 3)
+export const supabaseCandidatas = createClient(
+  process.env.SUPABASE_CANDIDATAS_URL || process.env.SUPABASE_1_URL,
+  process.env.SUPABASE_CANDIDATAS_KEY || process.env.SUPABASE_1_KEY
+);
+
+// Array com todos para iteração
+export const todosSupabases = [
+  { client: supabase1, nome: 'Supabase 1', tribunais: ['tjsp', 'tjrj'] },
+  { client: supabase2, nome: 'Supabase 2', tribunais: ['tjmg', 'trf3'] },
+  { client: supabase3, nome: 'Supabase 3', tribunais: ['trt2'] }
+];
+
+// Verificar se todas as credenciais estão configuradas
+export function verificarCredenciais() {
+  const erros = [];
+
+  if (!process.env.SUPABASE_1_URL || !process.env.SUPABASE_1_KEY) {
+    erros.push('Supabase 1: URL ou KEY não configuradas');
+  }
+
+  if (!process.env.SUPABASE_2_URL || !process.env.SUPABASE_2_KEY) {
+    erros.push('Supabase 2: URL ou KEY não configuradas');
+  }
+
+  if (!process.env.SUPABASE_3_URL || !process.env.SUPABASE_3_KEY) {
+    erros.push('Supabase 3: URL ou KEY não configuradas');
+  }
+
+  if (erros.length > 0) {
+    console.error('❌ Erros de configuração:');
+    erros.forEach(erro => console.error(`  - ${erro}`));
+    throw new Error('Configuração incompleta. Verifique as variáveis de ambiente.');
+  }
+
+  console.log('✅ Todas as credenciais Supabase configuradas corretamente');
+}
+```
+
+---
+
+### **services/supabase-manager.js**
+
+```javascript
+import { todosSupabases } from '../config/supabase.js';
+
+// ========================================
+// MAPA: Tribunal → Supabase
+// ========================================
+
+const MAPA_TRIBUNAIS = {
+  'tjsp': 0, // Supabase 1
+  'tjrj': 0, // Supabase 1
+  'tjmg': 1, // Supabase 2
+  'trf3': 1, // Supabase 2
+  'trt2': 2, // Supabase 3
+  'trt1': 2, // Supabase 3
+  'trf1': 2  // Supabase 3
+};
+
+// ========================================
+// FUNÇÕES DE DISTRIBUIÇÃO
+// ========================================
+
+/**
+ * Retorna o cliente Supabase correto para um tribunal
+ */
+export function getSupabasePorTribunal(tribunal) {
+  const indice = MAPA_TRIBUNAIS[tribunal.toLowerCase()];
+  
+  if (indice === undefined) {
+    console.warn(`⚠️  Tribunal ${tribunal} não mapeado. Usando Supabase 1.`);
+    return todosSupabases[0].client;
+  }
+
+  return todosSupabases[indice].client;
+}
+
+/**
+ * Retorna informações sobre qual Supabase usar para um tribunal
+ */
+export function getInfoSupabase(tribunal) {
+  const indice = MAPA_TRIBUNAIS[tribunal.toLowerCase()] || 0;
+  return todosSupabases[indice];
+}
+
+/**
+ * Salva processos no Supabase correto baseado no tribunal
+ */
+export async function salvarProcessos(processos, tribunal) {
+  if (!processos || processos.length === 0) {
+    return { success: true, count: 0 };
+  }
+
+  const supabase = getSupabasePorTribunal(tribunal);
+  const info = getInfoSupabase(tribunal);
+
+  console.log(`  💾 Salvando ${processos.length} processos no ${info.nome}...`);
+
+  try {
+    // Salvar em lotes de 1000
+    let totalSalvos = 0;
+
+    for (let i = 0; i < processos.length; i += 1000) {
+      const lote = processos.slice(i, i + 1000);
+
+      const { error } = await supabase
+        .from('processos_index')
+        .upsert(lote, {
+          onConflict: 'numero_processo',
+          ignoreDuplicates: false
+        });
+
+      if (error) {
+        console.error(`  ❌ Erro ao salvar lote ${i}-${i + lote.length}:`, error.message);
+        throw error;
+      }
+
+      totalSalvos += lote.length;
+      console.log(`  ✅ Salvos ${totalSalvos}/${processos.length}`);
+    }
+
+    return { success: true, count: totalSalvos };
+
+  } catch (error) {
+    console.error(`❌ Erro ao salvar processos no ${info.nome}:`, error);
+    return { success: false, error: error.message, count: 0 };
+  }
+}
+
+/**
+ * Busca processos em TODOS os Supabase (por CPF ou nome)
+ */
+export async function buscarProcessosEmTodos(cpf, nome) {
+  const cpfLimpo = cpf ? cpf.replace(/\D/g, '') : null;
+  const nomeUpper = nome ? nome.toUpperCase().trim() : null;
+
+  const promessas = todosSupabases.map(async ({ client, nome: nomeSupabase }) => {
+    try {
+      let query = client.from('processos_index').select('*');
+
+      if (cpfLimpo && nomeUpper) {
+        query = query.or(`cpfs.cs.{${cpfLimpo}},nomes.cs.{${nomeUpper}}`);
+      } else if (cpfLimpo) {
+        query = query.contains('cpfs', [cpfLimpo]);
+      } else if (nomeUpper) {
+        query = query.contains('nomes', [nomeUpper]);
+      } else {
+        return [];
+      }
+
+      const { data, error } = await query;
+
+      if (error) {
+        console.error(`Erro ao buscar em ${nomeSupabase}:`, error.message);
+        return [];
+      }
+
+      return data || [];
+
+    } catch (error) {
+      console.error(`Erro ao buscar em ${nomeSupabase}:`, error);
+      return [];
+    }
+  });
+
+  // Executar todas as buscas em paralelo
+  const resultados = await Promise.all(promessas);
+
+  // Combinar todos os resultados
+  const todosProcessos = resultados.flat();
+
+  // Remover duplicados (caso um processo apareça em mais de um Supabase)
+  const unicos = Array.from(
+    new Map(todosProcessos.map(p => [p.numero_processo, p])).values()
+  );
+
+  return unicos;
+}
+
+/**
+ * Obter estatísticas de todos os Supabase
+ */
+export async function getEstatisticasTodasBases() {
+  const stats = [];
+
+  for (const { client, nome, tribunais } of todosSupabases) {
+    try {
+      const { count, error } = await client
+        .from('processos_index')
+        .select('*', { count: 'exact', head: true });
+
+      if (error) {
+        console.error(`Erro ao contar ${nome}:`, error.message);
+        stats.push({
+          nome,
+          tribunais,
+          totalProcessos: 0,
+          status: 'erro',
+          erro: error.message
+        });
+      } else {
+        const espacoMB = Math.round((count * 0.3) / 1

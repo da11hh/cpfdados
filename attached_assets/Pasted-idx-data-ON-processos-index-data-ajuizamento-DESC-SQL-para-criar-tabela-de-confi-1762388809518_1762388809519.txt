@@ -1,0 +1,884 @@
+idx_data ON processos_index(data_ajuizamento DESC);
+    `;
+
+    // SQL para criar tabela de configuração
+    const sqlConfig = `
+      -- Tabela de configuração
+      CREATE TABLE IF NOT EXISTS config (
+        id INTEGER PRIMARY KEY,
+        ultima_sync TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT NOW()
+      );
+
+      -- Inserir registro inicial
+      INSERT INTO config (id, ultima_sync)
+      VALUES (1, NOW() - INTERVAL '1 day')
+      ON CONFLICT (id) DO NOTHING;
+    `;
+
+    // Criar em todos os Supabase
+    for (const { client, nome } of todosSupabases) {
+      console.log(`📦 Criando tabelas em ${nome}...`);
+
+      try {
+        // Criar tabela de processos
+        const { error: errorProcessos } = await client.rpc('exec_sql', {
+          sql: sqlProcessos
+        });
+
+        if (errorProcessos) {
+          console.log(`  ⚠️  Tabela processos_index: ${errorProcessos.message}`);
+          console.log(`  💡 Crie manualmente no SQL Editor do Supabase`);
+        } else {
+          console.log(`  ✅ Tabela processos_index criada`);
+        }
+
+        // Criar tabela de config
+        const { error: errorConfig } = await client.rpc('exec_sql', {
+          sql: sqlConfig
+        });
+
+        if (errorConfig) {
+          console.log(`  ⚠️  Tabela config: ${errorConfig.message}`);
+          console.log(`  💡 Crie manualmente no SQL Editor do Supabase`);
+        } else {
+          console.log(`  ✅ Tabela config criada`);
+        }
+
+      } catch (error) {
+        console.error(`  ❌ Erro em ${nome}:`, error.message);
+        console.log(`\n  📝 Execute manualmente no SQL Editor do ${nome}:`);
+        console.log('\n  ' + sqlProcessos.split('\n').join('\n  '));
+        console.log('\n  ' + sqlConfig.split('\n').join('\n  '));
+      }
+    }
+
+    console.log('\n✅ Estrutura criada com sucesso!\n');
+    console.log('📌 IMPORTANTE: Se houver erros, execute os SQLs manualmente no Supabase:');
+    console.log('   Dashboard → SQL Editor → New Query → Cole o SQL\n');
+
+  } catch (error) {
+    console.error('❌ Erro ao criar tabelas:', error.message);
+  }
+}
+
+// Executar
+criarTabelas();
+```
+
+---
+
+### **scripts/download-inicial.js**
+
+```javascript
+import { verificarCredenciais } from '../config/supabase.js';
+import { baixarPorJanelas } from '../services/datajud.js';
+import { salvarProcessos } from '../services/supabase-manager.js';
+
+/**
+ * Download inicial - Baixa processos dos últimos X anos
+ */
+export async function downloadInicial(anos = 2) {
+  console.log('\n' + '='.repeat(60));
+  console.log('📥 DOWNLOAD INICIAL');
+  console.log('='.repeat(60));
+  console.log(`⏰ Iniciado em: ${new Date().toLocaleString('pt-BR')}`);
+  console.log(`📅 Período: Últimos ${anos} anos`);
+  console.log(`⚠️  AVISO: Isso pode demorar várias horas!`);
+  console.log('='.repeat(60) + '\n');
+
+  try {
+    // Verificar credenciais
+    verificarCredenciais();
+
+    // Calcular datas
+    const hoje = new Date();
+    const dataInicio = new Date();
+    dataInicio.setFullYear(dataInicio.getFullYear() - anos);
+
+    console.log(`📅 Data início: ${dataInicio.toLocaleDateString('pt-BR')}`);
+    console.log(`📅 Data fim: ${hoje.toLocaleDateString('pt-BR')}\n`);
+
+    // Definir tribunais por Supabase
+    const tribunaisConfig = [
+      { tribunais: ['tjsp', 'tjrj'], supabase: 'Supabase 1' },
+      { tribunais: ['tjmg', 'trf3'], supabase: 'Supabase 2' },
+      { tribunais: ['trt2'], supabase: 'Supabase 3' }
+    ];
+
+    const resultados = [];
+    let totalBaixados = 0;
+
+    // Processar cada grupo de tribunais
+    for (const { tribunais, supabase } of tribunaisConfig) {
+      console.log('\n' + '─'.repeat(60));
+      console.log(`📦 ${supabase}: ${tribunais.join(', ').toUpperCase()}`);
+      console.log('─'.repeat(60) + '\n');
+
+      for (const tribunal of tribunais) {
+        console.log(`🏛️  Processando ${tribunal.toUpperCase()}...`);
+
+        try {
+          const inicio = Date.now();
+
+          // Baixar processos em janelas de 30 dias
+          const processos = await baixarPorJanelas(
+            tribunal,
+            dataInicio.toISOString().split('T')[0],
+            hoje.toISOString().split('T')[0],
+            30 // janelas de 30 dias
+          );
+
+          const duracao = Math.round((Date.now() - inicio) / 1000 / 60); // minutos
+
+          if (processos.length === 0) {
+            console.log(`  ⚠️  Nenhum processo encontrado`);
+            resultados.push({
+              tribunal,
+              total: 0,
+              sucesso: true,
+              duracaoMin: duracao
+            });
+            continue;
+          }
+
+          // Salvar no Supabase correto
+          console.log(`\n  💾 Salvando ${processos.length} processos...`);
+          const resultado = await salvarProcessos(processos, tribunal);
+
+          if (resultado.success) {
+            totalBaixados += resultado.count;
+            console.log(`  ✅ ${resultado.count} processos salvos`);
+            console.log(`  ⏱️  Duração: ${duracao} minutos\n`);
+
+            resultados.push({
+              tribunal,
+              total: resultado.count,
+              sucesso: true,
+              duracaoMin: duracao
+            });
+          } else {
+            console.log(`  ❌ Erro ao salvar: ${resultado.error}\n`);
+            resultados.push({
+              tribunal,
+              total: 0,
+              sucesso: false,
+              erro: resultado.error,
+              duracaoMin: duracao
+            });
+          }
+
+        } catch (error) {
+          console.error(`  ❌ Erro ao processar ${tribunal}:`, error.message);
+          resultados.push({
+            tribunal,
+            total: 0,
+            sucesso: false,
+            erro: error.message
+          });
+        }
+
+        // Aguardar 5 segundos entre tribunais
+        await sleep(5000);
+      }
+    }
+
+    // Resumo final
+    console.log('\n' + '='.repeat(60));
+    console.log('✅ DOWNLOAD INICIAL CONCLUÍDO');
+    console.log('='.repeat(60));
+    console.log(`📊 Total de processos baixados: ${totalBaixados.toLocaleString('pt-BR')}`);
+    console.log(`🎯 Sucesso: ${resultados.filter(r => r.sucesso).length}/${resultados.length} tribunais`);
+    console.log(`⏱️  Duração total: ${Math.round(resultados.reduce((acc, r) => acc + (r.duracaoMin || 0), 0))} minutos`);
+    console.log('='.repeat(60));
+
+    // Detalhamento por tribunal
+    console.log('\n📋 DETALHAMENTO POR TRIBUNAL:\n');
+    resultados.forEach(r => {
+      const emoji = r.sucesso ? '✅' : '❌';
+      console.log(`  ${emoji} ${r.tribunal.toUpperCase()}: ${r.total.toLocaleString('pt-BR')} processos (${r.duracaoMin}min)`);
+      if (r.erro) {
+        console.log(`     Erro: ${r.erro}`);
+      }
+    });
+
+    console.log('\n🎉 Seu banco de dados está pronto para uso!\n');
+
+    return {
+      success: true,
+      totalBaixados,
+      resultados
+    };
+
+  } catch (error) {
+    console.error('\n❌ ERRO NO DOWNLOAD INICIAL:', error.message);
+    console.error(error.stack);
+
+    return {
+      success: false,
+      error: error.message
+    };
+  }
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Se executado diretamente
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const anos = parseInt(process.argv[2]) || 2;
+  downloadInicial(anos);
+}
+```
+
+---
+
+### **scripts/teste-conexao.js**
+
+```javascript
+import { todosSupabases, verificarCredenciais } from '../config/supabase.js';
+import { testarConexaoDataJud } from '../services/datajud.js';
+
+/**
+ * Testa todas as conexões
+ */
+async function testarConexoes() {
+  console.log('\n🧪 TESTANDO CONEXÕES\n');
+
+  try {
+    // 1. Verificar variáveis de ambiente
+    console.log('📋 Verificando variáveis de ambiente...');
+    verificarCredenciais();
+    console.log('');
+
+    // 2. Testar conexão com API DataJud
+    console.log('🌐 Testando API DataJud...');
+    const datajudOk = await testarConexaoDataJud('tjsp');
+    console.log('');
+
+    // 3. Testar conexão com cada Supabase
+    console.log('📦 Testando Supabase...\n');
+    
+    for (const { client, nome, tribunais } of todosSupabases) {
+      console.log(`  ${nome} (${tribunais.join(', ').toUpperCase()}):`);
+
+      try {
+        // Tentar buscar dados
+        const { data, error } = await client
+          .from('processos_index')
+          .select('numero_processo')
+          .limit(1);
+
+        if (error) {
+          if (error.code === '42P01') {
+            console.log(`    ⚠️  Tabela 'processos_index' não existe`);
+            console.log(`    💡 Execute: npm run criar-tabelas`);
+          } else {
+            console.log(`    ❌ Erro: ${error.message}`);
+          }
+        } else {
+          console.log(`    ✅ Conectado com sucesso!`);
+          
+          // Contar processos
+          const { count } = await client
+            .from('processos_index')
+            .select('*', { count: 'exact', head: true });
+          
+          console.log(`    📊 Processos: ${(count || 0).toLocaleString('pt-BR')}`);
+        }
+
+      } catch (error) {
+        console.log(`    ❌ Erro de conexão: ${error.message}`);
+      }
+
+      console.log('');
+    }
+
+    // 4. Resumo
+    console.log('─'.repeat(60));
+    if (datajudOk) {
+      console.log('✅ Todas as conexões estão funcionando!');
+      console.log('🎉 Sistema pronto para uso!\n');
+    } else {
+      console.log('⚠️  Algumas conexões falharam. Verifique os logs acima.\n');
+    }
+
+  } catch (error) {
+    console.error('❌ Erro ao testar conexões:', error.message);
+  }
+}
+
+// Executar
+testarConexoes();
+```
+
+---
+
+### **utils/helpers.js**
+
+```javascript
+/**
+ * Formata um número com separadores de milhares
+ */
+export function formatarNumero(numero) {
+  return numero.toLocaleString('pt-BR');
+}
+
+/**
+ * Formata uma data no padrão brasileiro
+ */
+export function formatarData(data) {
+  if (!data) return 'N/A';
+  return new Date(data).toLocaleDateString('pt-BR');
+}
+
+/**
+ * Formata uma data e hora no padrão brasileiro
+ */
+export function formatarDataHora(data) {
+  if (!data) return 'N/A';
+  return new Date(data).toLocaleString('pt-BR');
+}
+
+/**
+ * Calcula diferença de tempo em formato legível
+ */
+export function calcularDiferencaTempo(dataInicio, dataFim) {
+  const diff = dataFim - dataInicio;
+  const segundos = Math.floor(diff / 1000);
+  const minutos = Math.floor(segundos / 60);
+  const horas = Math.floor(minutos / 60);
+
+  if (horas > 0) {
+    return `${horas}h ${minutos % 60}min`;
+  } else if (minutos > 0) {
+    return `${minutos}min ${segundos % 60}s`;
+  } else {
+    return `${segundos}s`;
+  }
+}
+
+/**
+ * Valida CPF
+ */
+export function validarCPF(cpf) {
+  cpf = cpf.replace(/\D/g, '');
+
+  if (cpf.length !== 11) return false;
+  if (/^(\d)\1{10}$/.test(cpf)) return false;
+
+  let soma = 0;
+  let resto;
+
+  for (let i = 1; i <= 9; i++) {
+    soma += parseInt(cpf.substring(i - 1, i)) * (11 - i);
+  }
+
+  resto = (soma * 10) % 11;
+  if (resto === 10 || resto === 11) resto = 0;
+  if (resto !== parseInt(cpf.substring(9, 10))) return false;
+
+  soma = 0;
+  for (let i = 1; i <= 10; i++) {
+    soma += parseInt(cpf.substring(i - 1, i)) * (12 - i);
+  }
+
+  resto = (soma * 10) % 11;
+  if (resto === 10 || resto === 11) resto = 0;
+  if (resto !== parseInt(cpf.substring(10, 11))) return false;
+
+  return true;
+}
+
+/**
+ * Formata CPF
+ */
+export function formatarCPF(cpf) {
+  cpf = cpf.replace(/\D/g, '');
+  return cpf.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4');
+}
+
+/**
+ * Sleep/aguardar
+ */
+export function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Retry com backoff exponencial
+ */
+export async function retry(fn, options = {}) {
+  const {
+    maxTentativas = 3,
+    delayInicial = 1000,
+    fator = 2,
+    onRetry = null
+  } = options;
+
+  let ultimoErro;
+
+  for (let tentativa = 1; tentativa <= maxTentativas; tentativa++) {
+    try {
+      return await fn();
+    } catch (error) {
+      ultimoErro = error;
+
+      if (tentativa === maxTentativas) {
+        throw error;
+      }
+
+      const delay = delayInicial * Math.pow(fator, tentativa - 1);
+      
+      if (onRetry) {
+        onRetry(tentativa, delay, error);
+      }
+
+      await sleep(delay);
+    }
+  }
+
+  throw ultimoErro;
+}
+```
+
+---
+
+### **utils/logger.js**
+
+```javascript
+/**
+ * Sistema simples de logs com cores
+ */
+
+const CORES = {
+  reset: '\x1b[0m',
+  vermelho: '\x1b[31m',
+  verde: '\x1b[32m',
+  amarelo: '\x1b[33m',
+  azul: '\x1b[34m',
+  magenta: '\x1b[35m',
+  cyan: '\x1b[36m',
+  cinza: '\x1b[90m'
+};
+
+function timestamp() {
+  return new Date().toLocaleTimeString('pt-BR');
+}
+
+export function log(mensagem) {
+  console.log(`[${timestamp()}] ${mensagem}`);
+}
+
+export function info(mensagem) {
+  console.log(`${CORES.azul}ℹ [${timestamp()}] ${mensagem}${CORES.reset}`);
+}
+
+export function sucesso(mensagem) {
+  console.log(`${CORES.verde}✅ [${timestamp()}] ${mensagem}${CORES.reset}`);
+}
+
+export function aviso(mensagem) {
+  console.log(`${CORES.amarelo}⚠️  [${timestamp()}] ${mensagem}${CORES.reset}`);
+}
+
+export function erro(mensagem, error = null) {
+  console.error(`${CORES.vermelho}❌ [${timestamp()}] ${mensagem}${CORES.reset}`);
+  if (error) {
+    console.error(`${CORES.cinza}${error.stack || error.message}${CORES.reset}`);
+  }
+}
+
+export function debug(mensagem) {
+  if (process.env.NODE_ENV === 'development') {
+    console.log(`${CORES.cinza}🐛 [${timestamp()}] ${mensagem}${CORES.reset}`);
+  }
+}
+
+export function separador() {
+  console.log('─'.repeat(60));
+}
+
+export function titulo(texto) {
+  console.log('\n' + '='.repeat(60));
+  console.log(`${CORES.cyan}${texto}${CORES.reset}`);
+  console.log('='.repeat(60) + '\n');
+}
+```
+
+---
+
+## 📝 SCRIPTS SQL PARA SUPABASE
+
+Execute esses SQLs **manualmente** em cada um dos 3 Supabase (SQL Editor):
+
+```sql
+-- ========================================
+-- TABELA DE PROCESSOS
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS processos_index (
+  numero_processo TEXT PRIMARY KEY,
+  tribunal TEXT NOT NULL,
+  data_ajuizamento DATE,
+  tipo TEXT CHECK (tipo IN ('criminal', 'trabalhista', 'civel', 'execucao')),
+  cpfs TEXT[] NOT NULL DEFAULT '{}',
+  nomes TEXT[] NOT NULL DEFAULT '{}',
+  created_at TIMESTAMP DEFAULT NOW()
+);
+
+-- Comentários
+COMMENT ON TABLE processos_index IS 'Índice de processos judiciais';
+COMMENT ON COLUMN processos_index.numero_processo IS 'Número único do processo';
+COMMENT ON COLUMN processos_index.tribunal IS 'Tribunal de origem (tjsp, tjrj, etc)';
+COMMENT ON COLUMN processos_index.tipo IS 'Tipo do processo';
+COMMENT ON COLUMN processos_index.cpfs IS 'Array de CPFs das partes envolvidas';
+COMMENT ON COLUMN processos_index.nomes IS 'Array de nomes das partes envolvidas';
+
+-- ========================================
+-- ÍNDICES PARA BUSCA RÁPIDA
+-- ========================================
+
+-- Índice GIN para arrays de CPFs (busca super rápida)
+CREATE INDEX IF NOT EXISTS idx_cpfs 
+ON processos_index USING GIN(cpfs);
+
+-- Índice GIN para arrays de nomes
+CREATE INDEX IF NOT EXISTS idx_nomes 
+ON processos_index USING GIN(nomes);
+
+-- Índice normal para tribunal
+CREATE INDEX IF NOT EXISTS idx_tribunal 
+ON processos_index(tribunal);
+
+-- Índice normal para tipo
+CREATE INDEX IF NOT EXISTS idx_tipo 
+ON processos_index(tipo);
+
+-- Índice para data (ordem decrescente)
+CREATE INDEX IF NOT EXISTS idx_data 
+ON processos_index(data_ajuizamento DESC);
+
+-- Índice composto (tribunal + tipo)
+CREATE INDEX IF NOT EXISTS idx_tribunal_tipo 
+ON processos_index(tribunal, tipo);
+
+-- ========================================
+-- TABELA DE CONFIGURAÇÃO
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS config (
+  id INTEGER PRIMARY KEY,
+  ultima_sync TIMESTAMP NOT NULL,
+  updated_at TIMESTAMP DEFAULT NOW()
+);
+
+COMMENT ON TABLE config IS 'Configurações do sistema';
+COMMENT ON COLUMN config.ultima_sync IS 'Data/hora da última sincronização';
+
+-- Inserir registro inicial (última sync = ontem)
+INSERT INTO config (id, ultima_sync)
+VALUES (1, NOW() - INTERVAL '1 day')
+ON CONFLICT (id) DO NOTHING;
+
+-- ========================================
+-- TABELA DE CANDIDATAS (apenas no Supabase 1 ou Candidatas)
+-- ========================================
+
+CREATE TABLE IF NOT EXISTS candidatas (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  nome TEXT NOT NULL,
+  cpf TEXT NOT NULL,
+  telefone TEXT,
+  email TEXT,
+  estado TEXT,
+  
+  -- Status da verificação
+  status_verificacao TEXT DEFAULT 'pendente' 
+    CHECK (status_verificacao IN ('pendente', 'processando', 'aprovada', 'rejeitada', 'revisar', 'erro')),
+  
+  -- Resultados
+  total_processos INTEGER DEFAULT 0,
+  processos_criminais INTEGER DEFAULT 0,
+  processos_civeis INTEGER DEFAULT 0,
+  processos_trabalhistas INTEGER DEFAULT 0,
+  processos_execucoes INTEGER DEFAULT 0,
+  
+  -- Detalhes
+  detalhes_processos JSONB,
+  motivo_rejeicao TEXT,
+  ultima_consulta TIMESTAMP,
+  
+  -- Metadados
+  created_at TIMESTAMP DEFAULT NOW(),
+  updated_at TIMESTAMP DEFAULT NOW()
+);
+
+-- Índices
+CREATE INDEX IF NOT EXISTS idx_candidatas_cpf ON candidatas(cpf);
+CREATE INDEX IF NOT EXISTS idx_candidatas_status ON candidatas(status_verificacao);
+CREATE INDEX IF NOT EXISTS idx_candidatas_created ON candidatas(created_at DESC);
+
+-- ========================================
+-- FUNÇÃO PARA ATUALIZAR updated_at AUTOMATICAMENTE
+-- ========================================
+
+CREATE OR REPLACE FUNCTION atualizar_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = NOW();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Trigger para candidatas
+CREATE TRIGGER trigger_atualizar_updated_at_candidatas
+BEFORE UPDATE ON candidatas
+FOR EACH ROW
+EXECUTE FUNCTION atualizar_updated_at();
+
+-- Trigger para config
+CREATE TRIGGER trigger_atualizar_updated_at_config
+BEFORE UPDATE ON config
+FOR EACH ROW
+EXECUTE FUNCTION atualizar_updated_at();
+
+-- ========================================
+-- VIEWS ÚTEIS
+-- ========================================
+
+-- View: Estatísticas gerais
+CREATE OR REPLACE VIEW stats_gerais AS
+SELECT
+  COUNT(*) as total_processos,
+  COUNT(DISTINCT tribunal) as total_tribunais,
+  COUNT(*) FILTER (WHERE tipo = 'criminal') as total_criminais,
+  COUNT(*) FILTER (WHERE tipo = 'trabalhista') as total_trabalhistas,
+  COUNT(*) FILTER (WHERE tipo = 'civel') as total_civeis,
+  COUNT(*) FILTER (WHERE tipo = 'execucao') as total_execucoes,
+  MIN(data_ajuizamento) as processo_mais_antigo,
+  MAX(data_ajuizamento) as processo_mais_recente,
+  MAX(created_at) as ultima_indexacao
+FROM processos_index;
+
+-- View: Processos por tribunal
+CREATE OR REPLACE VIEW stats_por_tribunal AS
+SELECT
+  tribunal,
+  COUNT(*) as total,
+  COUNT(*) FILTER (WHERE tipo = 'criminal') as criminais,
+  COUNT(*) FILTER (WHERE tipo = 'trabalhista') as trabalhistas,
+  COUNT(*) FILTER (WHERE tipo = 'civel') as civeis,
+  MIN(data_ajuizamento) as mais_antigo,
+  MAX(data_ajuizamento) as mais_recente
+FROM processos_index
+GROUP BY tribunal
+ORDER BY total DESC;
+
+-- ========================================
+-- GRANTS (Permissões)
+-- ========================================
+
+-- Permitir leitura das views
+GRANT SELECT ON stats_gerais TO anon, authenticated;
+GRANT SELECT ON stats_por_tribunal TO anon, authenticated;
+
+-- ========================================
+-- CONFIGURAÇÕES DE PERFORMANCE
+-- ========================================
+
+-- Aumentar work_mem para queries com arrays
+ALTER TABLE processos_index SET (
+  autovacuum_vacuum_scale_factor = 0.05,
+  autovacuum_analyze_scale_factor = 0.02
+);
+
+-- ========================================
+-- FINALIZADO
+-- ========================================
+
+-- Verificar estrutura
+SELECT 
+  'processos_index' as tabela,
+  COUNT(*) as total_registros,
+  pg_size_pretty(pg_total_relation_size('processos_index')) as tamanho
+FROM processos_index
+UNION ALL
+SELECT 
+  'config' as tabela,
+  COUNT(*) as total_registros,
+  pg_size_pretty(pg_total_relation_size('config')) as tamanho
+FROM config;
+```
+
+---
+
+## 🚀 INSTRUÇÕES DE USO
+
+### **1. Setup Inicial (no Replit)**
+
+```bash
+# 1. Instalar dependências
+npm install
+
+# 2. Testar conexões
+npm run teste
+
+# 3. Criar tabelas (se der erro, use SQL manual acima)
+npm run criar-tabelas
+
+# 4. Download inicial (DEMORADO - 8-12h)
+npm run download-inicial
+
+# 5. Iniciar servidor
+npm start
+```
+
+---
+
+### **2. Configurar Webhook no Supabase**
+
+No Supabase onde está a tabela `candidatas`:
+
+1. **Database → Webhooks → Create a new hook**
+2. **Configurações:**
+   - Name: `candidata_inserida`
+   - Table: `candidatas`
+   - Events: ☑️ INSERT
+   - Type: HTTP Request
+   - Method: POST
+   - URL: `https://seu-repl.replit.app/api/webhook/candidata-inserida`
+   - HTTP Headers:
+     ```
+     Content-Type: application/json
+     Authorization: Bearer SEU_ADMIN_TOKEN
+     ```
+
+---
+
+### **3. Endpoints Disponíveis**
+
+```
+GET  /                              # Info do serviço
+GET  /health                        # Health check
+GET  /dashboard                     # Dashboard visual
+GET  /api/stats                     # Estatísticas gerais
+GET  /api/stats/detalhado           # Estatísticas por Supabase (requer token)
+
+POST /api/webhook/candidata-inserida    # Webhook do Supabase (requer token)
+POST /api/admin/atualizar-base          # Forçar atualização (requer token)
+POST /api/admin/download-inicial        # Download inicial (requer token)
+```
+
+---
+
+### **4. Testes**
+
+```bash
+# Testar conexões
+npm run teste
+
+# Testar webhook manualmente
+curl -X POST https://seu-repl.replit.app/api/webhook/candidata-inserida \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer SEU_TOKEN" \
+  -d '{
+    "record": {
+      "id": "123",
+      "nome": "Maria Silva",
+      "cpf": "12345678900"
+    }
+  }'
+
+# Ver estatísticas
+curl https://seu-repl.replit.app/api/stats
+```
+
+---
+
+## ⏰ CRONOGRAMA DE EXECUÇÃO
+
+### **Primeira Vez (Setup):**
+```
+Dia 1:
+  9h00 - Criar 3 projetos Supabase (30min)
+  9h30 - Criar projeto Replit (10min)
+  9h40 - Configurar variáveis de ambiente (10min)
+  9h50 - Instalar dependências (5min)
+  9h55 - Executar SQLs nas 3 bases (30min)
+  10h25 - Testar conexões (5min)
+  10h30 - Iniciar download inicial (deixar rodando)
+  
+  ⏰ Aguardar 8-12h...
+  
+Dia 2:
+  6h00 - Download concluído! ✅
+  6h05 - Configurar webhook (10min)
+  6h15 - Testar verificação (5min)
+  6h20 - Sistema 100% operacional! 🎉
+```
+
+### **Rotina Diária (Automático):**
+```
+Todo dia às 3h da manhã:
+  - Cron job dispara automaticamente
+  - Baixa processos novos das últimas 24h
+  - Salva nos Supabase corretos
+  - Atualiza última sincronização
+  - Duração: ~2-5 minutos
+```
+
+---
+
+## 📊 ESTIMATIVAS
+
+### **Storage:**
+```
+Supabase 1 (TJSP, TJRJ):
+  - ~350.000 processos
+  - ~105 MB
+  - 21% do limite
+
+Supabase 2 (TJMG, TRF3):
+  - ~250.000 processos
+  - ~75 MB
+  - 15% do limite
+
+Supabase 3 (TRT2, outros):
+  - ~150.000 processos
+  - ~45 MB
+  - 9% do limite
+
+TOTAL:
+  - ~750.000 processos
+  - ~225 MB
+  - 15% do limite total (1.5GB)
+  
+✅ Tem espaço para crescer por ANOS!
+```
+
+### **Performance:**
+```
+Busca por CPF: ~10-50ms ⚡
+Busca por Nome: ~50-100ms ⚡
+Verificação completa: ~200-500ms ⚡
+Atualização diária: ~2-5 minutos ⚡
+Download inicial: ~8-12 horas ⏰
+```
+
+---
+
+## 🎯 PRONTO!
+
+Você agora tem:
+
+✅ Sistema completo rodando no Replit  
+✅ 3 Supabase com 1.5GB total gratuito  
+✅ Download inicial dos últimos 2 anos  
+✅ Atualização automática diária  
+✅ Verificação automática de candidatas  
+✅ Dashboard de monitoramento  
+✅ API REST completa  
+
+**Cole todo esse documento no Replit e siga as instruções!** 🚀

@@ -1,0 +1,910 @@
+024); // ~300 bytes por processo
+
+        stats.push({
+          nome,
+          tribunais,
+          totalProcessos: count || 0,
+          espacoEstimadoMB: espacoMB,
+          status: 'ok'
+        });
+      }
+    } catch (error) {
+      stats.push({
+        nome,
+        tribunais,
+        totalProcessos: 0,
+        status: 'erro',
+        erro: error.message
+      });
+    }
+  }
+
+  return stats;
+}
+```
+
+---
+
+### **services/datajud.js**
+
+```javascript
+import fetch from 'node-fetch';
+
+const API_KEY = process.env.DATAJUD_API_KEY;
+const BASE_URL = 'https://api-publica.datajud.cnj.jus.br';
+
+// ========================================
+// FUNÇÕES DE DOWNLOAD
+// ========================================
+
+/**
+ * Baixa processos de um tribunal em um período específico
+ */
+export async function baixarProcessosPorPeriodo(tribunal, dataInicio, dataFim) {
+  const url = `${BASE_URL}/api_publica_${tribunal}/_search`;
+  
+  console.log(`\n📥 Baixando ${tribunal.toUpperCase()}: ${dataInicio} até ${dataFim}`);
+
+  let todosProcessos = [];
+  let from = 0;
+  const size = 1000; // Lotes de 1000
+
+  while (true) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Authorization': `APIKey ${API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          query: {
+            range: {
+              dataAjuizamento: {
+                gte: dataInicio,
+                lt: dataFim
+              }
+            }
+          },
+          _source: [
+            "numeroProcesso",
+            "dataAjuizamento",
+            "classe.nome",
+            "assuntos",
+            "partes.nome",
+            "partes.documentos"
+          ],
+          from: from,
+          size: size
+        })
+      });
+
+      if (!response.ok) {
+        console.error(`  ❌ Erro HTTP ${response.status}: ${response.statusText}`);
+        break;
+      }
+
+      const data = await response.json();
+      const hits = data.hits?.hits || [];
+
+      if (hits.length === 0) {
+        console.log(`  ✅ Fim dos resultados (total: ${todosProcessos.length})`);
+        break;
+      }
+
+      // Processar e extrair metadados
+      const processados = hits
+        .map(hit => extrairMetadados(hit._source, tribunal))
+        .filter(p => p !== null); // Remover nulos
+
+      todosProcessos.push(...processados);
+      from += hits.length;
+
+      console.log(`  📊 Baixados: ${todosProcessos.length} processos...`);
+
+      // Rate limit: aguardar 500ms entre requisições
+      await sleep(500);
+
+      // Se retornou menos que size, acabou
+      if (hits.length < size) {
+        console.log(`  ✅ Última página alcançada (total: ${todosProcessos.length})`);
+        break;
+      }
+
+      // Limite de segurança: máximo 50.000 por período
+      if (from >= 50000) {
+        console.log(`  ⚠️  Atingido limite de 50k processos. Considere dividir o período.`);
+        break;
+      }
+
+    } catch (error) {
+      console.error(`  ❌ Erro ao baixar ${tribunal}:`, error.message);
+      break;
+    }
+  }
+
+  return todosProcessos;
+}
+
+/**
+ * Baixa processos dividindo em janelas de tempo menores
+ */
+export async function baixarPorJanelas(tribunal, dataInicioGeral, dataFimGeral, diasPorJanela = 30) {
+  console.log(`\n🪟 Baixando ${tribunal.toUpperCase()} em janelas de ${diasPorJanela} dias`);
+  
+  let dataAtual = new Date(dataInicioGeral);
+  const dataFinal = new Date(dataFimGeral);
+  let todosProcessos = [];
+
+  while (dataAtual < dataFinal) {
+    const dataFimJanela = new Date(dataAtual);
+    dataFimJanela.setDate(dataFimJanela.getDate() + diasPorJanela);
+
+    // Não ultrapassar data final
+    if (dataFimJanela > dataFinal) {
+      dataFimJanela.setTime(dataFinal.getTime());
+    }
+
+    const processos = await baixarProcessosPorPeriodo(
+      tribunal,
+      dataAtual.toISOString().split('T')[0],
+      dataFimJanela.toISOString().split('T')[0]
+    );
+
+    todosProcessos.push(...processos);
+
+    console.log(`  ✅ Janela completa: +${processos.length} processos (total: ${todosProcessos.length})`);
+
+    dataAtual = dataFimJanela;
+
+    // Aguardar 2 segundos entre janelas
+    await sleep(2000);
+  }
+
+  return todosProcessos;
+}
+
+// ========================================
+// EXTRAÇÃO E CLASSIFICAÇÃO
+// ========================================
+
+/**
+ * Extrai metadados essenciais de um processo
+ */
+function extrairMetadados(processo, tribunal) {
+  if (!processo || !processo.numeroProcesso) {
+    return null;
+  }
+
+  const cpfs = [];
+  const nomes = [];
+
+  // Extrair CPFs e nomes das partes
+  if (processo.partes && Array.isArray(processo.partes)) {
+    processo.partes.forEach(parte => {
+      // Extrair nome
+      if (parte.nome) {
+        const nomeLimpo = parte.nome.toUpperCase().trim();
+        if (nomeLimpo.length > 3) { // Filtrar nomes muito curtos
+          nomes.push(nomeLimpo);
+        }
+      }
+
+      // Extrair CPF
+      if (parte.documentos && Array.isArray(parte.documentos)) {
+        parte.documentos.forEach(doc => {
+          if (doc.tipo === 'CPF' && doc.numero) {
+            const cpfLimpo = doc.numero.replace(/\D/g, '');
+            if (cpfLimpo.length === 11) { // CPF válido tem 11 dígitos
+              cpfs.push(cpfLimpo);
+            }
+          }
+        });
+      }
+    });
+  }
+
+  // Se não tem CPF nem nome, ignorar
+  if (cpfs.length === 0 && nomes.length === 0) {
+    return null;
+  }
+
+  return {
+    numero_processo: processo.numeroProcesso,
+    tribunal: tribunal,
+    data_ajuizamento: processo.dataAjuizamento || null,
+    tipo: classificarTipo(processo),
+    cpfs: [...new Set(cpfs)], // Remove duplicados
+    nomes: [...new Set(nomes)] // Remove duplicados
+  };
+}
+
+/**
+ * Classifica o tipo do processo
+ */
+function classificarTipo(processo) {
+  const classe = processo.classe?.nome?.toLowerCase() || '';
+  const assuntosStr = JSON.stringify(processo.assuntos || []).toLowerCase();
+
+  // Criminal
+  if (
+    classe.includes('criminal') ||
+    classe.includes('penal') ||
+    classe.includes('inquérito') ||
+    assuntosStr.includes('criminal') ||
+    assuntosStr.includes('penal') ||
+    assuntosStr.includes('homicídio') ||
+    assuntosStr.includes('roubo') ||
+    assuntosStr.includes('furto') ||
+    assuntosStr.includes('tráfico')
+  ) {
+    return 'criminal';
+  }
+
+  // Trabalhista
+  if (
+    classe.includes('trabalh') ||
+    classe.includes('reclamatória') ||
+    assuntosStr.includes('trabalh') ||
+    assuntosStr.includes('verbas rescisórias') ||
+    assuntosStr.includes('fgts')
+  ) {
+    return 'trabalhista';
+  }
+
+  // Execução
+  if (
+    classe.includes('execu') ||
+    assuntosStr.includes('execu')
+  ) {
+    return 'execucao';
+  }
+
+  // Padrão: cível
+  return 'civel';
+}
+
+// ========================================
+// UTILITÁRIOS
+// ========================================
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Testa conexão com a API DataJud
+ */
+export async function testarConexaoDataJud(tribunal = 'tjsp') {
+  try {
+    console.log(`🧪 Testando conexão com API DataJud (${tribunal})...`);
+
+    const hoje = new Date();
+    const ontem = new Date(hoje);
+    ontem.setDate(ontem.getDate() - 1);
+
+    const url = `${BASE_URL}/api_publica_${tribunal}/_search`;
+
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Authorization': `APIKey ${API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        query: { match_all: {} },
+        size: 1
+      })
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    }
+
+    const data = await response.json();
+
+    console.log(`✅ Conexão OK! Total de processos disponíveis: ${data.hits?.total?.value || 0}`);
+    return true;
+
+  } catch (error) {
+    console.error(`❌ Erro ao testar conexão:`, error.message);
+    return false;
+  }
+}
+```
+
+---
+
+### **services/verificador.js**
+
+```javascript
+import { supabaseCandidatas } from '../config/supabase.js';
+import { buscarProcessosEmTodos } from './supabase-manager.js';
+
+/**
+ * Verifica uma candidata consultando todos os Supabase
+ */
+export async function verificarCandidataWebhook(candidata) {
+  console.log(`\n🔍 Iniciando verificação: ${candidata.nome}`);
+  
+  try {
+    // 1. Marcar como "processando"
+    await supabaseCandidatas
+      .from('candidatas')
+      .update({ 
+        status_verificacao: 'processando',
+        ultima_consulta: new Date().toISOString()
+      })
+      .eq('id', candidata.id);
+
+    console.log(`  ⏳ Status: processando`);
+
+    // 2. Buscar processos em TODOS os Supabase
+    const cpfLimpo = candidata.cpf.replace(/\D/g, '');
+    const nomeUpper = candidata.nome.toUpperCase().trim();
+
+    console.log(`  🔎 Buscando CPF: ${cpfLimpo}`);
+    console.log(`  🔎 Buscando Nome: ${nomeUpper}`);
+
+    const processos = await buscarProcessosEmTodos(cpfLimpo, nomeUpper);
+
+    console.log(`  📊 Encontrados: ${processos.length} processos`);
+
+    // 3. Classificar processos por tipo
+    const criminais = processos.filter(p => p.tipo === 'criminal');
+    const trabalhistas = processos.filter(p => p.tipo === 'trabalhista');
+    const civeis = processos.filter(p => p.tipo === 'civel');
+    const execucoes = processos.filter(p => p.tipo === 'execucao');
+
+    console.log(`  🔴 Criminais: ${criminais.length}`);
+    console.log(`  🟡 Trabalhistas: ${trabalhistas.length}`);
+    console.log(`  🔵 Cíveis: ${civeis.length}`);
+    console.log(`  🟠 Execuções: ${execucoes.length}`);
+
+    // 4. Decidir status baseado nas regras
+    const { status, motivo } = decidirStatus(processos, criminais, trabalhistas);
+
+    console.log(`  ✅ Decisão: ${status.toUpperCase()}`);
+    if (motivo) console.log(`  💬 Motivo: ${motivo}`);
+
+    // 5. Atualizar candidata no Supabase
+    const resultado = await supabaseCandidatas
+      .from('candidatas')
+      .update({
+        status_verificacao: status,
+        motivo_rejeicao: motivo,
+        total_processos: processos.length,
+        processos_criminais: criminais.length,
+        processos_civeis: civeis.length,
+        processos_trabalhistas: trabalhistas.length,
+        processos_execucoes: execucoes.length,
+        detalhes_processos: processos.map(p => ({
+          numero: p.numero_processo,
+          tribunal: p.tribunal,
+          tipo: p.tipo,
+          data: p.data_ajuizamento
+        })),
+        ultima_consulta: new Date().toISOString()
+      })
+      .eq('id', candidata.id);
+
+    if (resultado.error) {
+      throw new Error(`Erro ao atualizar candidata: ${resultado.error.message}`);
+    }
+
+    console.log(`  ✅ Candidata atualizada com sucesso!`);
+    console.log(`  📋 Status final: ${status.toUpperCase()}\n`);
+
+    return {
+      success: true,
+      status,
+      totalProcessos: processos.length,
+      criminais: criminais.length
+    };
+
+  } catch (error) {
+    console.error(`  ❌ Erro na verificação:`, error.message);
+
+    // Marcar candidata como erro
+    try {
+      await supabaseCandidatas
+        .from('candidatas')
+        .update({
+          status_verificacao: 'erro',
+          motivo_rejeicao: `Erro na verificação: ${error.message}`,
+          ultima_consulta: new Date().toISOString()
+        })
+        .eq('id', candidata.id);
+    } catch (updateError) {
+      console.error(`  ❌ Erro ao atualizar status de erro:`, updateError.message);
+    }
+
+    return {
+      success: false,
+      error: error.message
+    };
+  }
+}
+
+/**
+ * Define o status baseado nas regras de negócio
+ */
+function decidirStatus(todosProcessos, criminais, trabalhistas) {
+  const total = todosProcessos.length;
+
+  // REGRA 1: Tem processo criminal? REJEITADA
+  if (criminais.length > 0) {
+    return {
+      status: 'rejeitada',
+      motivo: `${criminais.length} processo(s) criminal(is) encontrado(s)`
+    };
+  }
+
+  // REGRA 2: Muitos processos trabalhistas? REVISAR
+  if (trabalhistas.length > 5) {
+    return {
+      status: 'revisar',
+      motivo: `${trabalhistas.length} processos trabalhistas - análise manual necessária`
+    };
+  }
+
+  // REGRA 3: Muitos processos no total? REVISAR
+  if (total > 20) {
+    return {
+      status: 'revisar',
+      motivo: `${total} processos no total - perfil muito litigioso`
+    };
+  }
+
+  // REGRA 4: Passou em todos os critérios? APROVADA
+  return {
+    status: 'aprovada',
+    motivo: null
+  };
+}
+
+/**
+ * Customizar regras de aprovação
+ * Você pode ajustar esses números conforme necessário
+ */
+export const REGRAS_APROVACAO = {
+  max_processos_criminais: 0,        // 0 = não aceita nenhum
+  max_processos_trabalhistas: 5,     // Até 5 é ok
+  max_processos_total: 20,           // Até 20 é ok
+  considerar_execucoes: true         // Se true, execuções contam no total
+};
+```
+
+---
+
+### **services/storage-monitor.js**
+
+```javascript
+import { todosSupabases, supabaseCandidatas } from '../config/supabase.js';
+
+/**
+ * Obter estatísticas gerais (resumo)
+ */
+export async function getEstatisticasGerais() {
+  try {
+    let totalProcessos = 0;
+    let espacoUsadoMB = 0;
+    let ultimaSync = null;
+
+    // Contar processos em todos os Supabase
+    for (const { client } of todosSupabases) {
+      const { count } = await client
+        .from('processos_index')
+        .select('*', { count: 'exact', head: true });
+
+      totalProcessos += count || 0;
+    }
+
+    // Estimativa de espaço (300 bytes por processo)
+    espacoUsadoMB = Math.round((totalProcessos * 0.3) / 1024);
+
+    // Buscar última sincronização
+    try {
+      const { data: config } = await todosSupabases[0].client
+        .from('config')
+        .select('ultima_sync')
+        .eq('id', 1)
+        .single();
+
+      ultimaSync = config?.ultima_sync || null;
+    } catch (error) {
+      // Tabela config pode não existir ainda
+      ultimaSync = null;
+    }
+
+    return {
+      totalProcessos,
+      espacoUsadoMB,
+      espacoTotalMB: 1500, // 500MB × 3
+      ultimaSync,
+      totalSupabases: todosSupabases.length,
+      status: 'Operacional'
+    };
+
+  } catch (error) {
+    console.error('Erro ao obter estatísticas:', error);
+    return {
+      totalProcessos: 0,
+      espacoUsadoMB: 0,
+      espacoTotalMB: 1500,
+      ultimaSync: null,
+      totalSupabases: 3,
+      status: 'Erro',
+      erro: error.message
+    };
+  }
+}
+
+/**
+ * Obter estatísticas detalhadas (por Supabase)
+ */
+export async function getEstatisticasDetalhadas() {
+  const detalhes = [];
+
+  for (const { client, nome, tribunais } of todosSupabases) {
+    try {
+      // Contar total
+      const { count: total } = await client
+        .from('processos_index')
+        .select('*', { count: 'exact', head: true });
+
+      // Contar por tipo
+      const { count: criminais } = await client
+        .from('processos_index')
+        .select('*', { count: 'exact', head: true })
+        .eq('tipo', 'criminal');
+
+      const { count: trabalhistas } = await client
+        .from('processos_index')
+        .select('*', { count: 'exact', head: true })
+        .eq('tipo', 'trabalhista');
+
+      const { count: civeis } = await client
+        .from('processos_index')
+        .select('*', { count: 'exact', head: true })
+        .eq('tipo', 'civel');
+
+      const espacoMB = Math.round((total * 0.3) / 1024);
+      const percentualUso = ((espacoMB / 500) * 100).toFixed(1);
+
+      detalhes.push({
+        nome,
+        tribunais,
+        total: total || 0,
+        criminais: criminais || 0,
+        trabalhistas: trabalhistas || 0,
+        civeis: civeis || 0,
+        espacoMB,
+        percentualUso: `${percentualUso}%`,
+        status: 'ok'
+      });
+
+    } catch (error) {
+      detalhes.push({
+        nome,
+        tribunais,
+        total: 0,
+        status: 'erro',
+        erro: error.message
+      });
+    }
+  }
+
+  return detalhes;
+}
+
+/**
+ * Verificar se algum Supabase está chegando no limite
+ */
+export async function verificarLimites() {
+  const alertas = [];
+
+  for (const { client, nome } of todosSupabases) {
+    try {
+      const { count } = await client
+        .from('processos_index')
+        .select('*', { count: 'exact', head: true });
+
+      const espacoMB = Math.round((count * 0.3) / 1024);
+      const percentual = (espacoMB / 500) * 100;
+
+      if (percentual > 90) {
+        alertas.push({
+          tipo: 'crítico',
+          supabase: nome,
+          mensagem: `${nome} está com ${percentual.toFixed(1)}% de uso (${espacoMB}MB/500MB)`
+        });
+      } else if (percentual > 75) {
+        alertas.push({
+          tipo: 'aviso',
+          supabase: nome,
+          mensagem: `${nome} está com ${percentual.toFixed(1)}% de uso (${espacoMB}MB/500MB)`
+        });
+      }
+
+    } catch (error) {
+      alertas.push({
+        tipo: 'erro',
+        supabase: nome,
+        mensagem: `Erro ao verificar ${nome}: ${error.message}`
+      });
+    }
+  }
+
+  return alertas;
+}
+```
+
+---
+
+### **cron/atualizacao-diaria.js**
+
+```javascript
+import { todosSupabases } from '../config/supabase.js';
+import { baixarProcessosPorPeriodo } from '../services/datajud.js';
+import { salvarProcessos } from '../services/supabase-manager.js';
+
+/**
+ * Atualização diária de processos novos
+ */
+export async function atualizacaoDiaria() {
+  console.log('\n' + '='.repeat(60));
+  console.log('🔄 ATUALIZAÇÃO DIÁRIA INICIADA');
+  console.log('='.repeat(60));
+  console.log(`⏰ ${new Date().toLocaleString('pt-BR')}\n`);
+
+  try {
+    // 1. Buscar última sincronização
+    const ultimaSync = await getUltimaSincronizacao();
+    const hoje = new Date();
+
+    console.log(`📅 Última sincronização: ${ultimaSync.toLocaleString('pt-BR')}`);
+    console.log(`📅 Hoje: ${hoje.toLocaleString('pt-BR')}`);
+    console.log(`⏱️  Período: ${Math.round((hoje - ultimaSync) / (1000 * 60 * 60))} horas\n`);
+
+    // 2. Processar cada tribunal
+    const tribunaisPorSupabase = {
+      0: ['tjsp', 'tjrj'],
+      1: ['tjmg', 'trf3'],
+      2: ['trt2']
+    };
+
+    let totalNovos = 0;
+    const resultados = [];
+
+    for (const [indice, tribunais] of Object.entries(tribunaisPorSupabase)) {
+      const supabaseInfo = todosSupabases[parseInt(indice)];
+      
+      console.log(`\n${'─'.repeat(60)}`);
+      console.log(`📦 ${supabaseInfo.nome} (${tribunais.join(', ').toUpperCase()})`);
+      console.log('─'.repeat(60));
+
+      for (const tribunal of tribunais) {
+        console.log(`\n🏛️  ${tribunal.toUpperCase()}`);
+
+        try {
+          // Baixar processos novos
+          const processos = await baixarProcessosPorPeriodo(
+            tribunal,
+            ultimaSync.toISOString().split('T')[0],
+            hoje.toISOString().split('T')[0]
+          );
+
+          if (processos.length === 0) {
+            console.log(`  ⏭️  Sem processos novos`);
+            resultados.push({
+              tribunal,
+              sucesso: true,
+              novos: 0
+            });
+            continue;
+          }
+
+          // Salvar no Supabase correto
+          const resultado = await salvarProcessos(processos, tribunal);
+
+          if (resultado.success) {
+            totalNovos += resultado.count;
+            console.log(`  ✅ ${resultado.count} processos novos salvos`);
+            resultados.push({
+              tribunal,
+              sucesso: true,
+              novos: resultado.count
+            });
+          } else {
+            console.log(`  ❌ Erro ao salvar: ${resultado.error}`);
+            resultados.push({
+              tribunal,
+              sucesso: false,
+              erro: resultado.error
+            });
+          }
+
+        } catch (error) {
+          console.error(`  ❌ Erro no tribunal ${tribunal}:`, error.message);
+          resultados.push({
+            tribunal,
+            sucesso: false,
+            erro: error.message
+          });
+        }
+
+        // Aguardar 2 segundos entre tribunais
+        await sleep(2000);
+      }
+    }
+
+    // 3. Atualizar data da última sincronização
+    await atualizarUltimaSincronizacao(hoje);
+
+    // 4. Limpar processos antigos (opcional - manter janela de 2 anos)
+    await limparProcessosAntigos();
+
+    // 5. Resumo final
+    console.log('\n' + '='.repeat(60));
+    console.log('✅ ATUALIZAÇÃO CONCLUÍDA');
+    console.log('='.repeat(60));
+    console.log(`📊 Total de processos novos: ${totalNovos}`);
+    console.log(`⏱️  Duração: ${Math.round((new Date() - hoje) / 1000)} segundos`);
+    console.log(`🎯 Sucesso: ${resultados.filter(r => r.sucesso).length}/${resultados.length} tribunais`);
+    console.log('='.repeat(60) + '\n');
+
+    return {
+      success: true,
+      totalNovos,
+      resultados
+    };
+
+  } catch (error) {
+    console.error('\n❌ ERRO NA ATUALIZAÇÃO:', error.message);
+    console.error(error.stack);
+    
+    return {
+      success: false,
+      error: error.message
+    };
+  }
+}
+
+/**
+ * Buscar data da última sincronização
+ */
+async function getUltimaSincronizacao() {
+  try {
+    const { data, error } = await todosSupabases[0].client
+      .from('config')
+      .select('ultima_sync')
+      .eq('id', 1)
+      .single();
+
+    if (error || !data || !data.ultima_sync) {
+      // Se não encontrou, retorna ontem
+      const ontem = new Date();
+      ontem.setDate(ontem.getDate() - 1);
+      return ontem;
+    }
+
+    return new Date(data.ultima_sync);
+
+  } catch (error) {
+    // Se erro, retorna ontem
+    const ontem = new Date();
+    ontem.setDate(ontem.getDate() - 1);
+    return ontem;
+  }
+}
+
+/**
+ * Atualizar data da última sincronização
+ */
+async function atualizarUltimaSincronizacao(data) {
+  try {
+    // Atualizar em todos os Supabase
+    for (const { client, nome } of todosSupabases) {
+      const { error } = await client
+        .from('config')
+        .upsert({
+          id: 1,
+          ultima_sync: data.toISOString(),
+          updated_at: new Date().toISOString()
+        });
+
+      if (error) {
+        console.warn(`⚠️  Aviso: Não foi possível atualizar última sync em ${nome}`);
+      }
+    }
+
+    console.log(`\n✅ Última sincronização atualizada: ${data.toLocaleString('pt-BR')}`);
+
+  } catch (error) {
+    console.error('Erro ao atualizar última sync:', error.message);
+  }
+}
+
+/**
+ * Limpar processos com mais de 2 anos (janela deslizante)
+ */
+async function limparProcessosAntigos() {
+  try {
+    const doisAnosAtras = new Date();
+    doisAnosAtras.setFullYear(doisAnosAtras.getFullYear() - 2);
+
+    console.log(`\n🗑️  Limpando processos anteriores a ${doisAnosAtras.toLocaleDateString('pt-BR')}...`);
+
+    let totalRemovidos = 0;
+
+    for (const { client, nome } of todosSupabases) {
+      const { data, error } = await client
+        .from('processos_index')
+        .delete()
+        .lt('data_ajuizamento', doisAnosAtras.toISOString().split('T')[0])
+        .select('numero_processo');
+
+      if (error) {
+        console.warn(`  ⚠️  Erro ao limpar ${nome}:`, error.message);
+      } else {
+        const removidos = data?.length || 0;
+        totalRemovidos += removidos;
+        if (removidos > 0) {
+          console.log(`  🗑️  ${nome}: ${removidos} processos removidos`);
+        }
+      }
+    }
+
+    if (totalRemovidos > 0) {
+      console.log(`✅ Total removido: ${totalRemovidos} processos antigos\n`);
+    } else {
+      console.log(`✅ Nenhum processo antigo para remover\n`);
+    }
+
+  } catch (error) {
+    console.error('Erro ao limpar processos antigos:', error.message);
+  }
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+```
+
+---
+
+### **scripts/criar-tabelas.js**
+
+```javascript
+import { todosSupabases, verificarCredenciais } from '../config/supabase.js';
+
+/**
+ * Cria as tabelas necessárias em todos os Supabase
+ */
+async function criarTabelas() {
+  console.log('\n🏗️  CRIANDO ESTRUTURA DAS TABELAS\n');
+
+  try {
+    // Verificar credenciais
+    verificarCredenciais();
+
+    // SQL para criar tabela processos_index
+    const sqlProcessos = `
+      -- Tabela de processos
+      CREATE TABLE IF NOT EXISTS processos_index (
+        numero_processo TEXT PRIMARY KEY,
+        tribunal TEXT NOT NULL,
+        data_ajuizamento DATE,
+        tipo TEXT,
+        cpfs TEXT[] NOT NULL DEFAULT '{}',
+        nomes TEXT[] NOT NULL DEFAULT '{}',
+        created_at TIMESTAMP DEFAULT NOW()
+      );
+
+      -- Índices para busca rápida
+      CREATE INDEX IF NOT EXISTS idx_cpfs ON processos_index USING GIN(cpfs);
+      CREATE INDEX IF NOT EXISTS idx_nomes ON processos_index USING GIN(nomes);
+      CREATE INDEX IF NOT EXISTS idx_tribunal ON processos_index(tribunal);
+      CREATE INDEX IF NOT EXISTS idx_tipo ON processos_index(tipo);
+      CREATE INDEX IF NOT EXISTS
